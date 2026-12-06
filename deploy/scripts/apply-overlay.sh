@@ -473,6 +473,37 @@ fi
 
 echo "Rendering overlay '$environment' with tag '$image_tag'..."
 kubectl kustomize "$tmp_overlay_path" >"$rendered_manifest_path"
+if [[ "$dev_runtime" == "true" ]]; then
+  python3 - "$rendered_manifest_path" "$namespace" <<'PY'
+import base64
+from pathlib import Path
+import sys
+
+try:
+    import yaml
+except ImportError:
+    raise SystemExit("DEV runtime requires PyYAML (python3-yaml).") from None
+
+manifest = Path(sys.argv[1])
+try:
+    documents = list(yaml.safe_load_all(manifest.read_text(encoding="utf-8")))
+    auth_secret, = (
+        resource for resource in documents
+        if isinstance(resource, dict) and resource.get("kind") == "Secret"
+        and resource.get("metadata", {}).get("name") == "auth-secrets"
+        and resource.get("metadata", {}).get("namespace") == sys.argv[2]
+    )
+    data = auth_secret["data"]
+    encoded = data["JWT_SECRET"]
+    decoded = base64.b64decode("".join(encoded.split()), validate=True)
+    canonical = base64.b64encode(decoded).decode("ascii")
+    if encoded != canonical:
+        data["JWT_SECRET"] = canonical
+        manifest.write_text(yaml.safe_dump_all(documents, sort_keys=False), encoding="utf-8")
+except (AttributeError, KeyError, OSError, TypeError, ValueError, yaml.YAMLError):
+    raise SystemExit("Failed to normalize JWT_SECRET in the rendered DEV auth-secrets Secret.") from None
+PY
+fi
 echo "Rendered manifest: $rendered_manifest_path"
 
 if [[ "$render_only" == "true" ]]; then
