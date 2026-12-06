@@ -1,0 +1,17 @@
+---
+- name: Add the external VPS to an existing WFP2 inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    wfp2_inventory_path: /home/nexoc/wfp2.local.ini
+
+  tasks:
+    - name: Maintain the external VPS block without changing existing inventory groups
+      ansible.builtin.blockinfile:
+        path: "{{ wfp2_inventory_path }}"
+        create: false
+        marker: '# {mark} ANSIBLE MANAGED WFP2 EXTERNAL VPS'
+        block: |
+          [external_vps]
+          vps ansible_host=10.8.0.1 ansible_user=nexoc ansible_ssh_private_key_file=~/.ssh/id_ed25519_vps ansible_python_interpreter=/usr/bin/python3 ansible_ssh_common_args='-o IdentitiesOnly=yes' ansible_ssh_use_tty=False

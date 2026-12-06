@@ -3,6 +3,8 @@
   hosts: gw
   gather_facts: false
   become: true
+  vars:
+    wg_campus_mtu: 1280
 
   pre_tasks:
     - name: Require only gw as the target
@@ -72,7 +74,7 @@
           temporary_config=$(mktemp /etc/wireguard/.wg-campus-config.XXXXXX)
           trap 'rm -f -- "$temporary_config"' EXIT
           {
-            printf '[Interface]\nAddress = 10.8.0.6/32\nPrivateKey = %s\n\n' "$private_key"
+            printf '[Interface]\nAddress = 10.8.0.6/32\nMTU = %s\nPrivateKey = %s\n\n' '{{ wg_campus_mtu | int }}' "$private_key"
             cat <<'CONF'
           [Peer]
           PublicKey = ZQSHA0Nn3BCCIqCTn8EOPqUNUVwQxWKxW24GiPIBPQ0=
@@ -106,6 +108,19 @@
         enabled: true
         state: "{{ 'restarted' if wg_campus_config.changed else 'started' }}"
       when: not ansible_check_mode
+
+    - name: Read the active wg-campus MTU
+      ansible.builtin.slurp:
+        src: /sys/class/net/wg-campus/mtu
+      register: wg_campus_active_mtu
+      when: not ansible_check_mode
+
+    - name: Correct MTU drift on the running wg-campus interface
+      ansible.builtin.command:
+        argv: [ip, link, set, dev, wg-campus, mtu, "{{ wg_campus_mtu | int }}"]
+      when:
+        - not ansible_check_mode
+        - (wg_campus_active_mtu.content | b64decode | trim | int) != (wg_campus_mtu | int)
 
     - name: Show the gw public key
       ansible.builtin.debug:
