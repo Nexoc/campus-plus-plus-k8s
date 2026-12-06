@@ -1,0 +1,65 @@
+---
+- name: Install the DEV Nginx proxy on gw
+  hosts: gw
+  gather_facts: false
+  become: true
+  vars:
+    gw_nginx_dev_upstream: "{{ hostvars['s6-dev'].ansible_host }}"
+    gw_nginx_dev_site: /etc/nginx/sites-available/campus-dev.conf
+
+  pre_tasks:
+    - name: Require only gw and an IPv4 address for s6-dev in inventory
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all == ['gw']
+          - "'s6-dev' in hostvars and hostvars['s6-dev'].ansible_host is defined"
+          - gw_nginx_dev_upstream is match('^[0-9]{1,3}([.][0-9]{1,3}){3}\\Z')
+          - gw_nginx_dev_upstream.split('.') | map('int') | max <= 255
+        fail_msg: Select only gw and set ansible_host for s6-dev to its IPv4 address.
+
+  tasks:
+    - name: Install Nginx without starting it before configuration is validated
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        policy_rc_d: 101
+
+    - name: Render the Campus DEV site from the existing template
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../deploy/infra/gw-nginx/campus-dev.conf"
+        dest: "{{ gw_nginx_dev_site }}"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Reload Nginx
+
+    - name: Enable the Campus DEV site
+      ansible.builtin.file:
+        src: "{{ gw_nginx_dev_site }}"
+        path: /etc/nginx/sites-enabled/campus-dev.conf
+        state: link
+      notify: Reload Nginx
+
+    - name: Disable the packaged default site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Reload Nginx
+
+    - name: Validate the complete Nginx configuration
+      ansible.builtin.command: /usr/sbin/nginx -t
+      changed_when: false
+
+    - name: Enable and start Nginx
+      ansible.builtin.systemd_service:
+        name: nginx
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Reload Nginx
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: reloaded
