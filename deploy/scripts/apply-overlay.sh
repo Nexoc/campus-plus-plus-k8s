@@ -127,6 +127,7 @@ if [[ "$dev_runtime" == "true" ]]; then
     echo "--dev-runtime is only supported with --environment dev." >&2
     exit 1
   }
+  require_command python3
   require_command sha256sum
   umask 077
 fi
@@ -256,6 +257,9 @@ endpoints:
   - addresses:
       - "$endpoint_address"
 EOF
+  if [[ "$dev_runtime" == "true" ]]; then
+    printf '%s\n' '    conditions: {}' >>"$target_path"
+  fi
 }
 
 db_endpoint_address=""
@@ -368,6 +372,31 @@ if [[ -n "$db_endpoint_file" ]]; then
 fi
 
 if [[ "$dev_runtime" == "true" ]]; then
+  python3 - "$tmp_overlay_path/secrets/auth-secrets.env" <<'PY'
+import base64
+from pathlib import Path
+import re
+import sys
+
+secret_file = Path(sys.argv[1])
+content = secret_file.read_bytes()
+
+
+def canonicalize_jwt_secret(match):
+    value = match.group(1)
+    # Match the JWT service's standard Base64 decoder, including optional padding.
+    # Leave its plain-text fallback intact.
+    if not re.fullmatch(rb'(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?', value):
+        return match.group(0)
+    padded = value + b'=' * (-len(value) % 4)
+    return b'JWT_SECRET=' + base64.b64encode(base64.b64decode(padded))
+
+
+normalized = re.sub(rb'(?m)^JWT_SECRET=([^\r\n]+)(?=\r?$)', canonicalize_jwt_secret, content)
+if normalized != content:
+    secret_file.write_bytes(normalized)
+PY
+
   dev_revision="$(
     cd "$tmp_app_root"
     {
@@ -404,7 +433,32 @@ spec:
   ttlSecondsAfterFinished: null
 EOF
   } >"$tmp_overlay_path/dev-runtime-patch.yaml"
-  sed -i '/^patches:[[:space:]]*$/a\  - path: dev-runtime-patch.yaml' "$tmp_kustomization_path"
+
+  cat >"$tmp_overlay_path/dev-runtime-httproute-patch.yaml" <<'EOF'
+- op: add
+  path: /spec/parentRefs/0/group
+  value: gateway.networking.k8s.io
+- op: add
+  path: /spec/parentRefs/0/kind
+  value: Gateway
+- op: add
+  path: /spec/rules/0/backendRefs/0/group
+  value: ""
+- op: add
+  path: /spec/rules/0/backendRefs/0/kind
+  value: Service
+- op: add
+  path: /spec/rules/0/backendRefs/0/weight
+  value: 1
+EOF
+  sed -i '/^patches:[[:space:]]*$/a\
+  - path: dev-runtime-patch.yaml\
+  - path: dev-runtime-httproute-patch.yaml\
+    target:\
+      group: gateway.networking.k8s.io\
+      version: v1\
+      kind: HTTPRoute\
+      name: campus' "$tmp_kustomization_path"
   grep -Fq 'path: dev-runtime-patch.yaml' "$tmp_kustomization_path" || {
     echo "Failed to add the DEV runtime patch to the temporary overlay." >&2
     exit 1
