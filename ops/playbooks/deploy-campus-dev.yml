@@ -151,6 +151,24 @@
           register: campus_dev_apply
           changed_when: campus_dev_apply.stdout is search('(?m) (created|configured|deleted)$')
           no_log: true
+
+        - name: Extract only Kubernetes resource names and change actions
+          vars:
+            campus_dev_job_delete_line: '(?m)^(job(?:[.]batch)?) "(campus-importer)" deleted(?: from campus-dev namespace)?\r?$'
+            campus_dev_job_delete_summary: '\1/\2 deleted'
+            campus_dev_change_line: '(?m)^([a-z][a-z0-9.-]*/[a-z0-9][a-z0-9.-]*) (created|configured|deleted)\r?$'
+          ansible.builtin.set_fact:
+            campus_dev_resource_changes: >-
+              {{ campus_dev_apply.stdout | default('')
+                 | regex_replace(campus_dev_job_delete_line, campus_dev_job_delete_summary)
+                 | regex_findall(campus_dev_change_line) | map('join', ' ') | list }}
+          changed_when: false
+          no_log: true
+
+        - name: Show sanitized DEV resource changes
+          ansible.builtin.debug:
+            msg: "{{ campus_dev_resource_changes }}"
+          when: campus_dev_resource_changes | length > 0
       always:
         - name: Remove the private runtime files
           ansible.builtin.file:
