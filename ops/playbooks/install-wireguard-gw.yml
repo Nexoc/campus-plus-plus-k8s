@@ -1,0 +1,113 @@
+---
+- name: Install the Campus WireGuard interface on gw
+  hosts: gw
+  gather_facts: false
+  become: true
+
+  pre_tasks:
+    - name: Require only gw as the target
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all == ['gw']
+        fail_msg: Select only gw from the inventory.
+
+  tasks:
+    - name: Install WireGuard tools
+      ansible.builtin.apt:
+        name: wireguard-tools
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure the WireGuard directory is private
+      ansible.builtin.file:
+        path: /etc/wireguard
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Generate the persistent gw private key once
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          umask 077
+          temporary_key=$(mktemp /etc/wireguard/.wg-campus-key.XXXXXX)
+          trap 'rm -f -- "$temporary_key"' EXIT
+          /usr/bin/wg genkey > "$temporary_key"
+          ln -- "$temporary_key" /etc/wireguard/wg-campus.key
+        creates: /etc/wireguard/wg-campus.key
+      no_log: true
+
+    - name: Restrict the persistent private key to root
+      ansible.builtin.file:
+        path: /etc/wireguard/wg-campus.key
+        state: file
+        owner: root
+        group: root
+        mode: '0600'
+      when: not ansible_check_mode
+
+    - name: Derive the gw public key without returning the private key
+      ansible.builtin.shell: /usr/bin/wg pubkey < /etc/wireguard/wg-campus.key
+      register: wg_campus_public_key
+      changed_when: false
+      no_log: true
+      when: not ansible_check_mode
+
+    - name: Save the corresponding gw public key
+      ansible.builtin.copy:
+        content: "{{ wg_campus_public_key.stdout }}\n"
+        dest: /etc/wireguard/wg-campus.pub
+        owner: root
+        group: root
+        mode: '0644'
+      when: not ansible_check_mode
+
+    - name: Write the wg-campus configuration privately if it changed
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          umask 077
+          private_key=$(< /etc/wireguard/wg-campus.key)
+          temporary_config=$(mktemp /etc/wireguard/.wg-campus-config.XXXXXX)
+          trap 'rm -f -- "$temporary_config"' EXIT
+          {
+            printf '[Interface]\nAddress = 10.8.0.6/32\nPrivateKey = %s\n\n' "$private_key"
+            cat <<'CONF'
+          [Peer]
+          PublicKey = ZQSHA0Nn3BCCIqCTn8EOPqUNUVwQxWKxW24GiPIBPQ0=
+          Endpoint = 130.185.118.138:51820
+          AllowedIPs = 10.8.0.1/32
+          PersistentKeepalive = 25
+          CONF
+          } > "$temporary_config"
+          if ! cmp -s "$temporary_config" /etc/wireguard/wg-campus.conf; then
+            mv -fT -- "$temporary_config" /etc/wireguard/wg-campus.conf
+            printf 'updated\n'
+          fi
+        executable: /bin/bash
+      register: wg_campus_config
+      changed_when: wg_campus_config.stdout == 'updated'
+      no_log: true
+      when: not ansible_check_mode
+
+    - name: Restrict the WireGuard configuration to root
+      ansible.builtin.file:
+        path: /etc/wireguard/wg-campus.conf
+        state: file
+        owner: root
+        group: root
+        mode: '0600'
+      when: not ansible_check_mode
+
+    - name: Enable and start wg-campus, restarting only for configuration changes
+      ansible.builtin.systemd_service:
+        name: wg-quick@wg-campus
+        enabled: true
+        state: "{{ 'restarted' if wg_campus_config.changed else 'started' }}"
+      when: not ansible_check_mode
+
+    - name: Show the gw public key
+      ansible.builtin.debug:
+        msg: "{{ wg_campus_public_key.stdout }}"
+      when: not ansible_check_mode
