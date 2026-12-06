@@ -1,0 +1,160 @@
+---
+- name: Deploy Campus++ to the WFP2 DEV cluster from gw
+  hosts: gw
+  gather_facts: false
+  vars:
+    campus_repo_root: "{{ playbook_dir }}/../.."
+    campus_dev_kubeconfig: /home/nexoc/.kube/dev.yaml
+    campus_dev_kubectl:
+      - /usr/local/bin/kubectl
+      - "--kubeconfig={{ campus_dev_kubeconfig }}"
+    campus_dev_templates: "{{ campus_repo_root }}/deploy/templates"
+    campus_dev_db_password: "{{ lookup('ansible.builtin.env', 'CAMPUS_DB_PASSWORD') }}"
+    campus_dev_jwt_secret: "{{ lookup('ansible.builtin.env', 'JWT_SECRET') }}"
+
+  pre_tasks:
+    - name: Require local gw, the DEV and database addresses, and an image tag
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all == ['gw']
+          - ansible_connection | default('') == 'local'
+          - "'s6-dev' in hostvars and 's4-db' in hostvars"
+          - hostvars['s6-dev'].ansible_host | default('') | length > 0
+          - hostvars['s4-db'].ansible_host | default('') | length > 0
+          - campus_image_tag | default('') is match('^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$')
+        fail_msg: Run on local gw with s6-dev and s4-db in inventory and set campus_image_tag.
+
+    - name: Read the active DEV kubeconfig server and TLS setting
+      ansible.builtin.command:
+        argv: >-
+          {{ campus_dev_kubectl + ['config', 'view', '--minify', '-o',
+          'jsonpath={.clusters[0].cluster.server}{"|"}{.clusters[0].cluster.insecure-skip-tls-verify}'] }}
+      register: campus_dev_kubeconfig_target
+      changed_when: false
+      check_mode: false
+
+    - name: Require the inventory API endpoint for s6-dev and verified TLS
+      vars:
+        campus_dev_expected_api: "https://{{ hostvars['s6-dev'].ansible_host }}:6443"
+      ansible.builtin.assert:
+        that:
+          - campus_dev_kubeconfig_target.stdout.split('|')[0] == campus_dev_expected_api
+          - campus_dev_kubeconfig_target.stdout.split('|')[1] | default('invalid') in ['', 'false']
+        fail_msg: "DEV kubeconfig must point to {{ campus_dev_expected_api }} with TLS verification enabled."
+
+    - name: Read DEV nodes as JSON
+      ansible.builtin.command:
+        argv: "{{ campus_dev_kubectl + ['--request-timeout=10s', 'get', 'nodes', '--output=json'] }}"
+      register: campus_dev_nodes
+      changed_when: false
+      check_mode: false
+
+    - name: Require exactly one Ready node named s6-dev
+      vars:
+        campus_dev_node_list: "{{ (campus_dev_nodes.stdout | from_json)['items'] }}"
+      ansible.builtin.assert:
+        that:
+          - campus_dev_node_list | length == 1
+          - campus_dev_node_list[0].metadata.name == 's6-dev'
+          - >-
+            (campus_dev_node_list[0].status.conditions | default([])
+             | selectattr('type', 'equalto', 'Ready') | map(attribute='status') | list) == ['True']
+        fail_msg: The API must report exactly one node named s6-dev with Ready=True.
+
+  tasks:
+    - name: Deploy from a private temporary DEV runtime directory
+      when: not ansible_check_mode
+      block:
+        - name: Require single-line secrets in the gw controller environment
+          block:
+            - name: Validate CAMPUS_DB_PASSWORD and JWT_SECRET without logging them
+              ansible.builtin.assert:
+                that:
+                  - campus_dev_db_password | length > 0
+                  - campus_dev_db_password.splitlines() == [campus_dev_db_password]
+                  - campus_dev_jwt_secret | length > 0
+                  - campus_dev_jwt_secret.splitlines() == [campus_dev_jwt_secret]
+              no_log: true
+          rescue:
+            - name: Report missing or invalid secret input
+              ansible.builtin.fail:
+                msg: Export non-empty single-line CAMPUS_DB_PASSWORD and JWT_SECRET on gw before running the playbook.
+
+        - name: Create a private staging directory outside the checkout
+          ansible.builtin.tempfile:
+            path: /tmp
+            state: directory
+            prefix: campus-dev-
+          register: campus_dev_stage
+          changed_when: false
+
+        - name: Create the private DEV subdirectory
+          ansible.builtin.file:
+            path: "{{ campus_dev_stage.path }}/dev"
+            state: directory
+            mode: '0700'
+          changed_when: false
+
+        - name: Stage the existing application configuration templates
+          ansible.builtin.copy:
+            src: "{{ campus_dev_templates }}/config/{{ item }}.env.example"
+            dest: "{{ campus_dev_stage.path }}/dev/{{ item }}.env"
+            mode: '0600'
+          loop: [auth-config, backend-config, importer-config]
+          changed_when: false
+
+        - name: Render the PostgreSQL endpoint using the inventory address
+          ansible.builtin.copy:
+            content: >-
+              {{ lookup('ansible.builtin.file', campus_dev_templates + '/secrets/db-endpoint.env.example')
+                 | replace('CHANGE_ME_IPV4', hostvars['s4-db'].ansible_host) }}
+            dest: "{{ campus_dev_stage.path }}/dev/db-endpoint.env"
+            mode: '0600'
+          changed_when: false
+
+        - name: Render the database credentials from the existing template
+          ansible.builtin.copy:
+            content: >-
+              {{ lookup('ansible.builtin.file', campus_dev_templates + '/secrets/db-secrets.env.example')
+                 | replace('replace-with-real-db-username', 'campus_app')
+                 | replace('replace-with-real-db-password', campus_dev_db_password) }}
+            dest: "{{ campus_dev_stage.path }}/dev/db-secrets.env"
+            mode: '0600'
+          changed_when: false
+          no_log: true
+          diff: false
+
+        - name: Render the JWT secret from the existing template
+          ansible.builtin.copy:
+            content: >-
+              {{ lookup('ansible.builtin.file', campus_dev_templates + '/secrets/auth-secrets.env.example')
+                 | replace('replace-with-real-base64-secret', campus_dev_jwt_secret) }}
+            dest: "{{ campus_dev_stage.path }}/dev/auth-secrets.env"
+            mode: '0600'
+          changed_when: false
+          no_log: true
+          diff: false
+
+        - name: Apply the DEV overlay without logging rendered secrets
+          ansible.builtin.command:
+            argv:
+              - bash
+              - "{{ campus_repo_root }}/deploy/scripts/apply-overlay.sh"
+              - --environment
+              - dev
+              - --image-tag
+              - "{{ campus_image_tag }}"
+              - --dev-runtime
+          environment:
+            KUBECONFIG: "{{ campus_dev_kubeconfig }}"
+            CAMPUS_SECRETS_ROOT: "{{ campus_dev_stage.path }}"
+          register: campus_dev_apply
+          changed_when: campus_dev_apply.stdout is search('(?m) (created|configured|deleted)$')
+          no_log: true
+      always:
+        - name: Remove the private runtime files
+          ansible.builtin.file:
+            path: "{{ campus_dev_stage.path }}"
+            state: absent
+          when: campus_dev_stage.path is defined
+          changed_when: false

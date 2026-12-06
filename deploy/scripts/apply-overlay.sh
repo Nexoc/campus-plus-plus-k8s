@@ -9,7 +9,7 @@
 #   temporary overlay copy
 # - optionally apply the rendered manifest to the target Kubernetes namespace
 # - show the current Envoy/Gateway API rollout resources after apply
-# - for HOME and PROD, render a Kubernetes DNS alias for the external PostgreSQL
+# - render a Kubernetes DNS alias for the external PostgreSQL
 #   endpoint from host-local runtime config without committing environment IPs
 #
 # This script is used both for manual operator runs and for the self-hosted
@@ -20,19 +20,20 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  deploy/scripts/apply-overlay.sh --environment <dev|home|prod> --image-tag <tag> [--render-only] [--manifest-out <path>]
+  deploy/scripts/apply-overlay.sh --environment <dev|home|prod> --image-tag <tag> [--dev-runtime] [--render-only] [--manifest-out <path>]
 
 Required:
   --environment   Target overlay: dev, home, or prod
   --image-tag     Immutable image tag to inject, for example home-dev-example
 
 Optional:
+  --dev-runtime   Stage DEV runtime configs, secrets and PostgreSQL endpoint from CAMPUS_SECRETS_ROOT/dev
   --render-only   Render the overlay but do not run kubectl apply
   --manifest-out  Path for the rendered manifest output
 
 Environment:
   CAMPUS_HTTPROUTE_HOSTNAME  Optional hostname override for the rendered HTTPRoute
-  CAMPUS_SECRETS_ROOT        Required for home/prod external s4-db endpoint config
+  CAMPUS_SECRETS_ROOT        Required for HOME, PROD, and --dev-runtime
 EOF
 }
 
@@ -57,6 +58,7 @@ image_tag=""
 render_only="false"
 manifest_out=""
 host_secrets_root="${CAMPUS_SECRETS_ROOT:-}"
+dev_runtime="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -70,6 +72,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --render-only)
       render_only="true"
+      shift
+      ;;
+    --dev-runtime)
+      dev_runtime="true"
       shift
       ;;
     --manifest-out)
@@ -115,6 +121,15 @@ require_command kubectl
 require_command mktemp
 require_command sed
 require_command install
+
+if [[ "$dev_runtime" == "true" ]]; then
+  [[ "$environment" == "dev" ]] || {
+    echo "--dev-runtime is only supported with --environment dev." >&2
+    exit 1
+  }
+  require_command sha256sum
+  umask 077
+fi
 
 stage_host_secret_file() {
   local source_path="$1"
@@ -247,7 +262,7 @@ db_endpoint_address=""
 db_endpoint_port=""
 db_endpoint_file=""
 
-if [[ "$environment" == "home" || "$environment" == "prod" ]]; then
+if [[ "$environment" == "home" || "$environment" == "prod" || "$dev_runtime" == "true" ]]; then
   [[ -n "$host_secrets_root" ]] || {
     echo "CAMPUS_SECRETS_ROOT is required for $environment db endpoint config." >&2
     exit 1
@@ -305,6 +320,12 @@ if [[ -n "$host_secrets_root" ]]; then
   stage_host_secret_file "$host_secret_dir/auth-secrets.env" "$tmp_overlay_path/secrets/auth-secrets.env"
 fi
 
+if [[ "$dev_runtime" == "true" ]]; then
+  for config in auth-config.env backend-config.env importer-config.env; do
+    stage_host_secret_file "$host_secret_dir/$config" "$tmp_overlay_path/config/$config"
+  done
+fi
+
 required_files=(
   "$tmp_overlay_path/config/auth-config.env"
   "$tmp_overlay_path/config/backend-config.env"
@@ -346,6 +367,50 @@ if [[ -n "$db_endpoint_file" ]]; then
   }
 fi
 
+if [[ "$dev_runtime" == "true" ]]; then
+  dev_revision="$(
+    cd "$tmp_app_root"
+    {
+      printf '%s\n' "$image_tag" "$db_endpoint_address" "$db_endpoint_port"
+      sha256sum base/importer-job.yaml base/common-labels.yaml overlays/dev/config/*.env overlays/dev/secrets/*.env
+    } | sha256sum
+  )"
+  dev_revision="${dev_revision%% *}"
+
+  # Trigger envFrom reloads and retain a completed importer for unchanged inputs.
+  {
+    for deployment in auth backend; do
+      cat <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: $deployment
+spec:
+  template:
+    metadata:
+      annotations:
+        campus.dev/runtime-revision: "$dev_revision"
+---
+EOF
+    done
+    cat <<EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: campus-importer
+  annotations:
+    campus.dev/runtime-revision: "$dev_revision"
+spec:
+  ttlSecondsAfterFinished: null
+EOF
+  } >"$tmp_overlay_path/dev-runtime-patch.yaml"
+  sed -i '/^patches:[[:space:]]*$/a\  - path: dev-runtime-patch.yaml' "$tmp_kustomization_path"
+  grep -Fq 'path: dev-runtime-patch.yaml' "$tmp_kustomization_path" || {
+    echo "Failed to add the DEV runtime patch to the temporary overlay." >&2
+    exit 1
+  }
+fi
+
 if [[ -z "$manifest_out" ]]; then
   rendered_manifest_path="$tmp_root/campus-$environment-rendered.yaml"
 else
@@ -359,6 +424,16 @@ echo "Rendered manifest: $rendered_manifest_path"
 if [[ "$render_only" == "true" ]]; then
   echo "Render-only mode enabled. Skipping kubectl apply."
   exit 0
+fi
+
+if [[ "$dev_runtime" == "true" ]]; then
+  # Kubernetes Job pod templates are immutable. Recreate only a stale or failed DEV importer.
+  existing_job="$(kubectl -n "$namespace" get job campus-importer --ignore-not-found \
+    -o 'jsonpath={.metadata.name}{"|"}{.metadata.annotations.campus\.dev/runtime-revision}{"|"}{.status.conditions[?(@.type=="Failed")].status}')"
+  IFS='|' read -r job_name job_revision job_failed <<<"$existing_job"
+  if [[ "$job_name" == "campus-importer" && ( "$job_revision" != "$dev_revision" || "$job_failed" == "True" ) ]]; then
+    kubectl -n "$namespace" delete job campus-importer --ignore-not-found --wait=true
+  fi
 fi
 
 echo "Applying manifest to namespace '$namespace'..."
