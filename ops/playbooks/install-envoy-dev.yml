@@ -148,6 +148,24 @@
             src: "{{ envoy_dev_values_path }}"
           register: envoy_desired_values
 
+        - name: Check whether campus-dev exists
+          ansible.builtin.command:
+            argv: >-
+              {{ envoy_kubectl_dev + ['--request-timeout=10s', 'get', 'namespace', 'campus-dev',
+              '--ignore-not-found', '--output=name'] }}
+          register: envoy_dev_namespace_lookup
+          changed_when: false
+
+        - name: Create campus-dev before reconciling the Envoy Helm release
+          ansible.builtin.command:
+            argv: "{{ envoy_kubectl_dev + ['--request-timeout=10s', 'create', 'namespace', 'campus-dev'] }}"
+          register: envoy_dev_namespace_create
+          when: envoy_dev_namespace_lookup.stdout | trim == ''
+          changed_when: envoy_dev_namespace_create.rc == 0
+          failed_when:
+            - envoy_dev_namespace_create.rc != 0
+            - "'(AlreadyExists)' not in envoy_dev_namespace_create.stderr"
+
         - name: Read the Envoy Helm release in the dev cluster
           ansible.builtin.command:
             argv: "{{ [envoy_helm_binary, 'list', '--filter=^' ~ envoy_release_name ~ '$', '--output=json'] + envoy_helm_dev_args }}"
@@ -161,7 +179,7 @@
           changed_when: false
           when: envoy_installed_release.status | default('') == 'deployed'
 
-        - name: Install or upgrade Envoy Gateway when the release differs
+        - name: Install, retry or upgrade the Envoy Gateway Helm release when needed
           ansible.builtin.command:
             argv:
               - "{{ envoy_helm_binary }}"
