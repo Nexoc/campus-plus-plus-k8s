@@ -1,0 +1,99 @@
+---
+- name: Install a single-node k3s server on s6-dev
+  hosts: dev
+  gather_facts: false
+  become: true
+  vars:
+    k3s_dev_version: "v1.35.11+k3s1"
+    k3s_dev_installer: /usr/local/bin/k3s-install-dev.sh
+
+  pre_tasks:
+    - name: Require s6-dev as the sole target
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all == ['s6-dev']
+        fail_msg: Select only s6-dev from the dev inventory group.
+
+  tasks:
+    - name: Check whether k3s is installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/k3s
+      register: k3s_binary
+
+    - name: Check the installed k3s version
+      ansible.builtin.command: /usr/local/bin/k3s --version
+      register: k3s_installed_version
+      changed_when: false
+      check_mode: false
+      when: k3s_binary.stat.exists
+
+    - name: Require the installed k3s version to match the pin
+      ansible.builtin.assert:
+        that:
+          - k3s_installed_version.stdout.split()[:3] == ['k3s', 'version', k3s_dev_version]
+        fail_msg: >-
+          Installed k3s version: {{ k3s_installed_version.stdout.split()[2] | default('unknown') }}.
+          Expected k3s version: {{ k3s_dev_version }}.
+      when: k3s_binary.stat.exists
+
+    - name: Check for the k3s server unit
+      ansible.builtin.stat:
+        path: /etc/systemd/system/k3s.service
+      register: k3s_server_unit
+
+    - name: Install the pinned k3s release when k3s is absent
+      when:
+        - not ansible_check_mode
+        - not k3s_binary.stat.exists
+      block:
+        - name: Install k3s installer prerequisites
+          ansible.builtin.apt:
+            name:
+              - ca-certificates
+              - curl
+            state: present
+            update_cache: true
+            cache_valid_time: 3600
+
+        - name: Download the installer from the pinned release
+          ansible.builtin.get_url:
+            url: "https://raw.githubusercontent.com/k3s-io/k3s/{{ k3s_dev_version }}/install.sh"
+            dest: "{{ k3s_dev_installer }}"
+            owner: root
+            group: root
+            mode: '0600'
+
+        - name: Install the standalone k3s server service
+          ansible.builtin.command:
+            argv:
+              - /bin/sh
+              - "{{ k3s_dev_installer }}"
+          environment:
+            INSTALL_K3S_VERSION: "{{ k3s_dev_version }}"
+            # Campus++ deploys Envoy Gateway separately.
+            INSTALL_K3S_EXEC: server --node-name=s6-dev --disable=traefik
+
+    - name: Ensure the k3s service is enabled and running
+      ansible.builtin.systemd:
+        name: k3s.service
+        enabled: true
+        state: started
+      when: not ansible_check_mode or k3s_server_unit.stat.exists
+
+    - name: Wait for Kubernetes node s6-dev to be Ready
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - --kubeconfig=/etc/rancher/k3s/k3s.yaml
+          - --request-timeout=15s
+          - wait
+          - --for=condition=Ready
+          - node/s6-dev
+          - --timeout=10s
+      register: k3s_node_ready
+      until: k3s_node_ready.rc == 0
+      retries: 30
+      delay: 5
+      changed_when: false
+      when: not ansible_check_mode

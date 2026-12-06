@@ -1,0 +1,202 @@
+---
+- name: Install Envoy Gateway in the dev cluster from gw
+  hosts: gw
+  gather_facts: false
+  vars:
+    envoy_dev_kubeconfig: /home/nexoc/.kube/dev.yaml
+    envoy_manifest_dir: /home/nexoc/campus-plus-plus-k8s/deploy/infra/envoy-gateway
+    envoy_dev_values_path: "{{ envoy_manifest_dir }}/values-dev.yaml"
+    envoy_gatewayclass_path: "{{ envoy_manifest_dir }}/gatewayclass.yaml"
+    envoy_namespace: envoy-gateway-system
+    envoy_release_name: eg
+    envoy_chart: oci://docker.io/envoyproxy/gateway-helm
+    envoy_chart_version: v1.7.2
+    envoy_helm_version: v4.3.2
+    envoy_helm_archive: "helm-{{ envoy_helm_version }}-linux-amd64.tar.gz"
+    envoy_helm_sha256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+    envoy_helm_binary: "{{ envoy_helm_lookup.stdout if envoy_helm_lookup.rc == 0 else '/usr/local/bin/helm' }}"
+    envoy_helm_dev_args:
+      - "--kubeconfig={{ envoy_dev_kubeconfig }}"
+      - "--namespace={{ envoy_namespace }}"
+    envoy_kubectl_dev:
+      - /usr/local/bin/kubectl
+      - "--kubeconfig={{ envoy_dev_kubeconfig }}"
+
+  pre_tasks:
+    - name: Verify the gw inventory and the dev cluster before installation
+      tags: [dev_preflight]
+      block:
+        - name: Require a local gw target and an inventory address for s6-dev
+          ansible.builtin.assert:
+            that:
+              - ansible_play_hosts_all == ['gw']
+              - ansible_connection | default('') == 'local'
+              - "'s6-dev' in hostvars"
+              - hostvars['s6-dev'].ansible_host | default('') | length > 0
+            fail_msg: Select only the local gw host and set ansible_host for s6-dev in the inventory.
+
+        - name: Check required files on gw
+          ansible.builtin.stat:
+            path: "{{ item }}"
+            follow: true
+          loop:
+            - "{{ envoy_dev_kubeconfig }}"
+            - "{{ envoy_dev_values_path }}"
+            - "{{ envoy_gatewayclass_path }}"
+          register: envoy_required_files
+
+        - name: Require readable kubeconfig, values and GatewayClass files
+          ansible.builtin.assert:
+            that:
+              - item.stat.isreg | default(false)
+              - item.stat.readable | default(false)
+            fail_msg: "Missing or unreadable file on gw: {{ item.item }}"
+          loop: "{{ envoy_required_files.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+        - name: Read the active API endpoint and TLS setting without contacting it
+          ansible.builtin.command:
+            argv: >-
+              {{ envoy_kubectl_dev + ['config', 'view', '--minify', '-o',
+              'jsonpath={.clusters[0].cluster.server}{"|"}{.clusters[0].cluster.insecure-skip-tls-verify}'] }}
+          register: envoy_dev_config_target
+          changed_when: false
+          check_mode: false
+
+        - name: Require the s6-dev API endpoint with TLS verification enabled
+          vars:
+            envoy_expected_api: "https://{{ hostvars['s6-dev'].ansible_host }}:6443"
+          ansible.builtin.assert:
+            that:
+              - envoy_dev_config_target.stdout.split('|')[0] == envoy_expected_api
+              - envoy_dev_config_target.stdout.split('|')[1] | default('invalid') in ['', 'false']
+            fail_msg: "The dev kubeconfig must use {{ envoy_expected_api }} with TLS verification enabled."
+
+        - name: Read Kubernetes nodes as JSON through the dev kubeconfig
+          ansible.builtin.command:
+            argv: "{{ envoy_kubectl_dev + ['--request-timeout=10s', 'get', 'nodes', '--output=json'] }}"
+          register: envoy_dev_nodes
+          changed_when: false
+          check_mode: false
+
+        - name: Require s6-dev to be the single Ready node
+          vars:
+            envoy_dev_node_list: "{{ (envoy_dev_nodes.stdout | from_json)['items'] }}"
+          ansible.builtin.assert:
+            that:
+              - envoy_dev_node_list | length == 1
+              - envoy_dev_node_list[0].metadata.name == 's6-dev'
+              - >-
+                (envoy_dev_node_list[0].status.conditions | default([])
+                 | selectattr('type', 'equalto', 'Ready') | map(attribute='status') | list) == ['True']
+            fail_msg: The API must report exactly one node named s6-dev with Ready=True.
+
+  tasks:
+    - name: Find Helm on gw
+      ansible.builtin.shell: command -v helm
+      register: envoy_helm_lookup
+      changed_when: false
+      failed_when: envoy_helm_lookup.rc not in [0, 1, 127]
+      check_mode: false
+
+    - name: Install pinned Helm on gw when missing
+      become: true
+      when: not ansible_check_mode and envoy_helm_lookup.rc != 0
+      block:
+        - name: Create a private Helm staging directory
+          ansible.builtin.tempfile:
+            state: directory
+            suffix: .helm
+          register: envoy_helm_tmp
+
+        - name: Download the Helm archive and verify SHA-256
+          ansible.builtin.get_url:
+            url: "https://get.helm.sh/{{ envoy_helm_archive }}"
+            dest: "{{ envoy_helm_tmp.path }}/{{ envoy_helm_archive }}"
+            checksum: "sha256:{{ envoy_helm_sha256 }}"
+            mode: '0600'
+
+        - name: Extract the verified Helm archive
+          ansible.builtin.unarchive:
+            src: "{{ envoy_helm_tmp.path }}/{{ envoy_helm_archive }}"
+            dest: "{{ envoy_helm_tmp.path }}"
+            remote_src: true
+
+        - name: Install the verified Helm binary
+          ansible.builtin.copy:
+            src: "{{ envoy_helm_tmp.path }}/linux-amd64/helm"
+            dest: /usr/local/bin/helm
+            remote_src: true
+            owner: root
+            group: root
+            mode: '0755'
+      always:
+        - name: Remove the Helm staging directory
+          ansible.builtin.file:
+            path: "{{ envoy_helm_tmp.path }}"
+            state: absent
+          when: envoy_helm_tmp.path is defined
+
+    - name: Reconcile and verify Envoy Gateway in the dev cluster
+      when: not ansible_check_mode
+      vars:
+        envoy_installed_release: "{{ (envoy_helm_list.stdout | trim | default('[]', true) | from_json | first) | default({}) }}"
+      block:
+        - name: Read the desired Envoy Helm values from gw
+          ansible.builtin.slurp:
+            src: "{{ envoy_dev_values_path }}"
+          register: envoy_desired_values
+
+        - name: Read the Envoy Helm release in the dev cluster
+          ansible.builtin.command:
+            argv: "{{ [envoy_helm_binary, 'list', '--filter=^' ~ envoy_release_name ~ '$', '--output=json'] + envoy_helm_dev_args }}"
+          register: envoy_helm_list
+          changed_when: false
+
+        - name: Read the user values of the deployed release
+          ansible.builtin.command:
+            argv: "{{ [envoy_helm_binary, 'get', 'values', envoy_release_name, '--output=json'] + envoy_helm_dev_args }}"
+          register: envoy_installed_values
+          changed_when: false
+          when: envoy_installed_release.status | default('') == 'deployed'
+
+        - name: Install or upgrade Envoy Gateway when the release differs
+          ansible.builtin.command:
+            argv:
+              - "{{ envoy_helm_binary }}"
+              - upgrade
+              - --install
+              - "{{ envoy_release_name }}"
+              - "{{ envoy_chart }}"
+              - "--version={{ envoy_chart_version }}"
+              - "--namespace={{ envoy_namespace }}"
+              - --create-namespace
+              - "--kubeconfig={{ envoy_dev_kubeconfig }}"
+              - "--values={{ envoy_dev_values_path }}"
+              - --reset-values
+              - --wait
+              - --timeout=5m
+          when: >-
+            envoy_installed_release.status | default('') != 'deployed' or
+            envoy_installed_release.chart not in [
+              'gateway-helm-' ~ envoy_chart_version,
+              'gateway-helm-' ~ (envoy_chart_version | regex_replace('^v', ''))
+            ] or
+            (envoy_installed_values.stdout | from_json) != (envoy_desired_values.content | b64decode | from_yaml)
+
+        - name: Apply the campus-envoy GatewayClass to the dev cluster
+          ansible.builtin.command:
+            argv: "{{ envoy_kubectl_dev + ['apply', '-f', envoy_gatewayclass_path] }}"
+          register: envoy_gatewayclass_apply
+          changed_when: envoy_gatewayclass_apply.stdout is search('(?m) (created|configured)$')
+
+        - name: Wait for the Envoy Gateway controller to be Available
+          ansible.builtin.command:
+            argv: "{{ envoy_kubectl_dev + ['--namespace=' ~ envoy_namespace, 'wait', '--for=condition=Available', 'deployment/envoy-gateway', '--timeout=5m'] }}"
+          changed_when: false
+
+        - name: Wait for GatewayClass campus-envoy to be Accepted
+          ansible.builtin.command:
+            argv: "{{ envoy_kubectl_dev + ['wait', '--for=condition=Accepted', 'gatewayclass/campus-envoy', '--timeout=5m'] }}"
+          changed_when: false

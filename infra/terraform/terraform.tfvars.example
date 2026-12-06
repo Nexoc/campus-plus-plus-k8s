@@ -1,0 +1,10 @@
+proxmox_endpoint = "https://pve.example.net:8006/"
+dev_cidr         = "192.0.2.106/24"
+dev_gateway      = "192.0.2.2"
+dev_dns          = "192.0.2.2"
+gw_vm_id         = 110
+gw_cidr          = "192.0.2.110/24"
+db_vm_id         = 104
+db_cidr          = "192.0.2.104/24"
+# Set TF_VAR_ssh_public_key to the contents of your OpenSSH .pub file.
+# Set PROXMOX_VE_API_TOKEN in the Terraform process environment.

@@ -1,0 +1,140 @@
+---
+- name: Set up the Campus++ PostgreSQL database on s4-db
+  hosts: db
+  gather_facts: false
+  become: true
+  vars:
+    campus_db_name: campus
+    campus_db_user: campus_app
+    campus_db_password: "{{ lookup('ansible.builtin.env', 'CAMPUS_DB_PASSWORD') }}"
+    postgres_conf_dir: /etc/postgresql/17/main
+    postgres_service: postgresql@17-main
+    postgres_dev_ip: "{{ hostvars['s6-dev'].ansible_host }}"
+
+  pre_tasks:
+    - name: Require s4-db and the DEV address in inventory
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all == ['s4-db']
+          - ansible_host is defined
+          - "'s6-dev' in hostvars"
+          - hostvars['s6-dev'].ansible_host is defined
+
+    - name: Require the application database password
+      ansible.builtin.assert:
+        that: campus_db_password | length > 0
+        fail_msg: Set CAMPUS_DB_PASSWORD on the Ansible controller before running this play.
+
+  tasks:
+    - name: Install PostgreSQL and Ansible module dependencies
+      ansible.builtin.apt:
+        name:
+          - postgresql-17
+          - python3-psycopg2
+          - acl
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure the PostgreSQL cluster is running
+      ansible.builtin.systemd_service:
+        name: "{{ postgres_service }}"
+        state: started
+
+    - name: Bind PostgreSQL to loopback and the database VM address
+      ansible.builtin.copy:
+        dest: "{{ postgres_conf_dir }}/conf.d/90-campus.conf"
+        content: |
+          listen_addresses = 'localhost,{{ ansible_host }}'
+          password_encryption = 'scram-sha-256'
+        owner: postgres
+        group: postgres
+        mode: '0644'
+      notify: Restart the PostgreSQL cluster
+
+    - name: Allow the DEV node to authenticate as the Campus++ role
+      ansible.builtin.blockinfile:
+        path: "{{ postgres_conf_dir }}/pg_hba.conf"
+        marker: "# {mark} ANSIBLE MANAGED CAMPUS DEV"
+        block: |
+          host {{ campus_db_name }} {{ campus_db_user }} {{ postgres_dev_ip }}/32 scram-sha-256
+      notify: Restart the PostgreSQL cluster
+
+    - name: Apply configuration before creating the database role
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure the Campus++ login exists
+      community.postgresql.postgresql_user:
+        name: "{{ campus_db_user }}"
+        password: "{{ campus_db_password }}"
+        role_attr_flags: LOGIN,NOSUPERUSER,NOCREATEDB,NOCREATEROLE
+        state: present
+      become_user: postgres
+      no_log: true
+
+    - name: Ensure the Campus++ database exists
+      community.postgresql.postgresql_db:
+        name: "{{ campus_db_name }}"
+        owner: "{{ campus_db_user }}"
+        state: present
+      become_user: postgres
+
+    - name: Check TCP 5432 from s6-dev to s4-db
+      ansible.builtin.wait_for:
+        host: "{{ hostvars[inventory_hostname].ansible_host }}"
+        port: 5432
+        timeout: 10
+      delegate_to: s6-dev
+      become: false
+      when: not ansible_check_mode
+
+    - name: Verify PostgreSQL login from a temporary DEV pod
+      when: not ansible_check_mode
+      block:
+        - name: Execute SELECT 1 in the DEV cluster
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig=/home/nexoc/.kube/dev.yaml
+              - --namespace=default
+              - run
+              - campus-db-ansible-check
+              - --image=postgres:17
+              - --restart=Never
+              - --stdin
+              - --attach=true
+              - --rm
+              - --quiet
+              - --pod-running-timeout=120s
+              - --command
+              - --
+              - /bin/sh
+              - -ec
+              - |
+                IFS= read -r PGPASSWORD
+                export PGPASSWORD
+                export PGCONNECT_TIMEOUT=10
+                exec psql -X -w -v ON_ERROR_STOP=1 -At \
+                  -h "$1" -U "$2" -d "$3" -c 'SELECT 1;'
+              - postgres-check
+              - "{{ hostvars[inventory_hostname].ansible_host }}"
+              - "{{ campus_db_user }}"
+              - "{{ campus_db_name }}"
+            stdin: "{{ campus_db_password }}"
+            stdin_add_newline: true
+          delegate_to: gw
+          become: false
+          register: campus_db_check
+          changed_when: false
+          failed_when: campus_db_check.rc != 0 or '1' not in campus_db_check.stdout_lines
+          no_log: true
+      rescue:
+        - name: Report the DEV database check failure
+          ansible.builtin.fail:
+            msg: The DEV pod did not complete SELECT 1. Check the PostgreSQL login, cluster events, and the DEV kubeconfig.
+
+  handlers:
+    - name: Restart the PostgreSQL cluster
+      ansible.builtin.systemd_service:
+        name: "{{ postgres_service }}"
+        state: restarted

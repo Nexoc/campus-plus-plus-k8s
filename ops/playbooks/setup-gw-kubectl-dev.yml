@@ -1,0 +1,88 @@
+---
+- name: Set up kubectl for the dev cluster on gw
+  hosts: gw
+  gather_facts: false
+  vars:
+    gw_kubectl_version: "v1.35.11"
+    gw_kubectl_url: "https://dl.k8s.io/release/{{ gw_kubectl_version }}/bin/linux/amd64/kubectl"
+    gw_kubectl_path: /usr/local/bin/kubectl
+    gw_dev_kubeconfig_path: /home/nexoc/.kube/dev.yaml
+    gw_dev_api_server: "https://{{ hostvars['s6-dev'].ansible_host }}:6443"
+
+  pre_tasks:
+    - name: Require an inventory address for s6-dev
+      ansible.builtin.assert:
+        that:
+          - "'s6-dev' in hostvars"
+          - hostvars['s6-dev'].ansible_host | default('') | length > 0
+        fail_msg: Set ansible_host for s6-dev in the inventory.
+
+  tasks:
+    - name: Install the pinned kubectl binary with SHA-256 verification
+      ansible.builtin.get_url:
+        url: "{{ gw_kubectl_url }}"
+        checksum: "sha256:{{ gw_kubectl_url }}.sha256"
+        dest: "{{ gw_kubectl_path }}"
+        owner: root
+        group: root
+        mode: '0755'
+      become: true
+
+    - name: Read the k3s kubeconfig from s6-dev
+      ansible.builtin.slurp:
+        src: /etc/rancher/k3s/k3s.yaml
+      delegate_to: s6-dev
+      become: true
+      register: k3s_dev_kubeconfig
+      no_log: true
+
+    - name: Ensure nexoc has a private kubeconfig directory
+      ansible.builtin.file:
+        path: "{{ gw_dev_kubeconfig_path | dirname }}"
+        state: directory
+        owner: nexoc
+        group: nexoc
+        mode: '0700'
+      become: true
+
+    - name: Prepare the dev kubeconfig for use on gw
+      vars:
+        source_kubeconfig: "{{ k3s_dev_kubeconfig.content | b64decode | from_yaml }}"
+      block:
+        - name: Require a single cluster in the k3s kubeconfig
+          ansible.builtin.assert:
+            that:
+              - source_kubeconfig.clusters | length == 1
+          no_log: true
+
+        - name: Write nexoc's dev kubeconfig with the inventory API address
+          vars:
+            dev_cluster: "{{ source_kubeconfig.clusters[0] | combine({'cluster': {'server': gw_dev_api_server}}, recursive=true) }}"
+          ansible.builtin.copy:
+            content: "{{ source_kubeconfig | combine({'clusters': [dev_cluster]}) | to_nice_yaml(indent=2) }}"
+            dest: "{{ gw_dev_kubeconfig_path }}"
+            owner: nexoc
+            group: nexoc
+            mode: '0600'
+          become: true
+          no_log: true
+          diff: false
+
+    - name: Verify s6-dev is Ready from gw using nexoc's kubeconfig
+      ansible.builtin.command:
+        argv:
+          - "{{ gw_kubectl_path }}"
+          - "--kubeconfig={{ gw_dev_kubeconfig_path }}"
+          - --request-timeout=10s
+          - get
+          - nodes
+          - s6-dev
+          - '-o=jsonpath={.status.conditions[?(@.type=="Ready")].status}'
+      become: true
+      become_user: nexoc
+      register: gw_dev_node_ready
+      until: gw_dev_node_ready.rc == 0 and gw_dev_node_ready.stdout == 'True'
+      retries: 5
+      delay: 5
+      changed_when: false
+      when: not ansible_check_mode
